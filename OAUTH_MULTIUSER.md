@@ -149,9 +149,10 @@ prints the exact value to set.
 could build an image in which `bot.py` does not exist. That Dockerfile, and the
 duplicate app it built, have both been deleted — nothing in the repo can hijack
 the build now, and nothing else can poll Telegram with the same `BOT_TOKEN`.
-`railway.toml` still pins `builder = "NIXPACKS"` and `startCommand = "python
-bot.py"`. Worth one look in Railway → the service → Settings → Build to confirm
-the Builder reads "Nixpacks" rather than a stale "Dockerfile Path".
+`railpack.json` still installs ffmpeg and pins `startCommand = "python bot.py"`
+(the `railway.toml` / Nixpacks config was retired when Railway stopped accepting
+config-as-code). Worth one look in Railway → the service → Settings → Build to
+confirm the Builder reads "Railpack" rather than a stale "Dockerfile Path".
 
 ### 5b. Variables to set (Railway dashboard → Variables)
 

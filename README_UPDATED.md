@@ -17,7 +17,7 @@
 > Upload Shorts, regular videos, import from TikTok, Instagram, X — all from your phone.
 
 > 🏗️ **`bot.py` is the only entry point.** Standalone, SQLite, colored buttons —
-> run it yourself, or let `Procfile` / `railway.toml` start `python bot.py`.
+> run it yourself, or let `Procfile` / `railpack.json` start `python bot.py`.
 
 ---
 

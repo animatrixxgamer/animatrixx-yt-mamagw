@@ -1,0 +1,7 @@
+{
+  "$schema": "schema.railpack.com",
+  "deploy": {
+    "aptPackages": ["...", "ffmpeg"],
+    "startCommand": "python bot.py"
+  }
+}

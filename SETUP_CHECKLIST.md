@@ -3,8 +3,8 @@
 Work top to bottom. Every step has a way to confirm it, so a failure can never
 hide behind a symptom that "hasn't changed".
 
-The bot deploys as **one file**, `bot.py`, started by `Procfile` / `railway.toml`
-as `python bot.py`. Nothing else in this repo is an entry point.
+The bot deploys as **one file**, `bot.py`, started by `railpack.json` (and
+`Procfile`) as `python bot.py`. Nothing else in this repo is an entry point.
 
 ---
 
@@ -42,9 +42,12 @@ The same fingerprint appears on `/diag`, in the Telegram `/diag` command, and as
 - [ ] **Settings → Networking** — note the public domain. Everywhere below, if it
       is not `animatrixx-yt-manager.up.railway.app`, replace it with whatever is
       shown here.
-- [ ] **Settings → Build** — the Builder must not say "Dockerfile Path". This repo
-      has no Dockerfile any more; `railway.toml` pins `builder = "NIXPACKS"` and
-      `startCommand = "python bot.py"`, and config-as-code overrides the dashboard.
+- [ ] **Settings → Build** — the Builder must say **Railpack** (the default). This
+      repo has no Dockerfile, and `railway.json` / `railway.toml` config-as-code has
+      been retired; `railpack.json` installs ffmpeg and pins
+      `startCommand = "python bot.py"`.
+- [ ] **Settings → Deploy** — restart policy is no longer in the repo. The default
+      (**On failure**, 10 retries) is what this bot wants; change it here if needed.
 
 ## 2. Railway — the volume (do this before the deploy)
 
@@ -99,8 +102,9 @@ STORAGE_DIR=/data
 ## 4. Cloud code — the repo Railway builds
 
 - [ ] Put this code on the branch Railway deploys, and make sure the repo has **no**
-      `Dockerfile`, `src/`, `docker-compose.yml` or `alembic*` left over — a
-      Dockerfile in the repo is built instead of `bot.py`.
+      `Dockerfile` (and no `railway.json` / `railway.toml`, both rejected as
+      deprecated config-as-code) — a Dockerfile in the repo is built instead of
+      `bot.py`, and a `railway.toml` makes Railway refuse the deploy.
 - [ ] No Git handy? Install the Railway CLI, then from the project folder:
 
 ```bash

@@ -4,7 +4,7 @@ A feature-packed Telegram bot for YouTube channel management, social video
 imports and script hosting, with colored inline buttons.
 
 > **`bot.py` is the only entry point.** Standalone, SQLite, colored buttons —
-> run it yourself, or let `Procfile` / `railway.toml` start `python bot.py`.
+> run it yourself, or let `Procfile` / `railpack.json` start `python bot.py`.
 >
 > A second aiogram + FastAPI app used to live in `src/` and polled Telegram with
 > the *same* `BOT_TOKEN`. Two pollers on one token split your updates between
