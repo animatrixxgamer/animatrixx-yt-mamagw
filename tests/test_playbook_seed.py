@@ -128,3 +128,42 @@ class TestIdempotency:
         assert bot.seed_playbook()
         assert _user(bot)["default_privacy"] == "unlisted"
         assert bot.get_setting(bot.PLAYBOOK_MARKER_KEY) == "v2"
+
+
+class TestSourcesAddedAfterTheSeed:
+    """A channel re-added by hand after a deploy must still get the cadence."""
+
+    def test_a_channel_added_after_the_seed_gets_the_cadence(self, bot):
+        bot.seed_playbook()
+
+        bot.add_source(UID, "creator", "https://www.tiktok.com/@creator", "chan")
+
+        row = bot.db_query("SELECT interval_seconds, max_per_run FROM tiktok_sources "
+                          "WHERE user_id = ?", (UID,), fetch=True)
+        assert row[0] == (86400, 1)
+
+    def test_an_explicit_interval_still_wins(self, bot):
+        bot.seed_playbook()
+
+        bot.add_source(UID, "creator", "https://www.tiktok.com/@creator", "chan",
+                       interval_seconds=3600)
+
+        row = bot.db_query("SELECT interval_seconds FROM tiktok_sources "
+                          "WHERE user_id = ?", (UID,), fetch=True)
+        assert row[0][0] == 3600
+
+    def test_other_accounts_keep_the_global_poll_default(self, bot):
+        bot.seed_playbook()
+
+        bot.add_source(222, "other", "https://www.tiktok.com/@other", "chan")
+
+        row = bot.db_query("SELECT interval_seconds FROM tiktok_sources "
+                          "WHERE user_id = 222", fetch=True)
+        assert row[0][0] is None
+
+    def test_an_unseeded_database_seeds_nothing_extra(self, bot):
+        bot.add_source(UID, "creator", "https://www.tiktok.com/@creator", "chan")
+
+        row = bot.db_query("SELECT interval_seconds FROM tiktok_sources "
+                          "WHERE user_id = ?", (UID,), fetch=True)
+        assert row[0][0] is None

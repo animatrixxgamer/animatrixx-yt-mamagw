@@ -2143,13 +2143,22 @@ def get_source(source_id: int, uid: Optional[int] = None) -> Optional[tuple]:
 def add_source(uid: int, handle: str, profile_url: str, channel_id: str,
                privacy: str = "private", max_per_run: int = 1,
                stagger_minutes: int = 0, title_template: str = "{title}",
-               credit_source: Optional[int] = None) -> int:
+               credit_source: Optional[int] = None,
+               interval_seconds: Optional[int] = None) -> int:
+    # A channel added after the playbook was seeded keeps the playbook cadence:
+    # the seed can only reach sources that already existed, and a new row with
+    # no interval would poll every TIKTOK_POLL_SECONDS instead of once a day.
+    # Existing rows are never touched here, so a menu-set interval still wins.
+    if interval_seconds is None and uid == PLAYBOOK_TG_ID \
+            and get_setting(PLAYBOOK_MARKER_KEY) == PLAYBOOK_VERSION:
+        interval_seconds = PLAYBOOK_SOURCE_INTERVAL_SECONDS
     return db_insert(
         'INSERT INTO tiktok_sources (user_id, handle, profile_url, channel_id, '
         'privacy_status, enabled, max_per_run, stagger_minutes, title_template, '
-        'credit_source, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)',
+        'credit_source, interval_seconds, created_at) '
+        'VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)',
         (uid, handle, profile_url, channel_id, privacy, max_per_run,
-         stagger_minutes, title_template, credit_source,
+         stagger_minutes, title_template, credit_source, interval_seconds,
          datetime.utcnow().isoformat()))
 
 
