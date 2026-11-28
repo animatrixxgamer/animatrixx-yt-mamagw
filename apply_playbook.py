@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Write the Channel Playbook into one Telegram account's bot.py settings.
 
-The columns below are the ones bot.py already reads for uploads and imports,
-so nothing in the bot changes; this just saves tapping through the menus.
+Since bot.py gained a first-boot seed (``seed_playbook``), a normal deploy
+already writes these values once by itself. This script is for forcing them
+onto an account again by hand — a database that was seeded long ago, or a
+second Telegram id. The columns below are the ones bot.py reads for uploads
+and imports; keep them in sync with bot.py's PLAYBOOK_* constants.
 
     python apply_playbook.py                 # 8018626840
     python apply_playbook.py --tg-id 123     # another account

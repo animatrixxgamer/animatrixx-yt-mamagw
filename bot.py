@@ -901,6 +901,77 @@ def set_setting(key: str, value: str) -> None:
              (key, str(value)))
 
 
+# ═════════════════════════════════════════════════════════════════
+#  CHANNEL PLAYBOOK — first-boot seed
+# ═════════════════════════════════════════════════════════════════
+# The values below are what the owner account should start with, so a plain
+# deploy applies them without anyone opening a shell (apply_playbook.py is now
+# only needed to force a re-apply by hand).
+#
+# This runs ONCE per database. A marker in `settings` records the version that
+# was applied, so settings changed later in the bot's menus are never touched
+# again — the seed cannot fire a second time. A deploy that wipes storage also
+# wipes the marker, which is correct: the database is fresh, so there is no
+# user preference left to preserve.
+
+PLAYBOOK_TG_ID = 8018626840
+PLAYBOOK_MARKER_KEY = "playbook_seed"
+PLAYBOOK_VERSION = "v1"
+
+# One line + 3-4 hashtags, no motivational block. Swap the genre hashtag per
+# video (#gojo, #eldenring, #marvelrivals ...) and keep the rest.
+PLAYBOOK_DESCRIPTION = ("daily anime & gaming edits · which one hit harder 👇\n\n"
+                        "#animeedit #relatable #edit")
+PLAYBOOK_TAGS = "anime edit,anime shorts,gaming edit,relatable,edit"
+PLAYBOOK_PRIVACY = "public"
+PLAYBOOK_DESC_TEMPLATE = "{title}\n\n#animeedit #relatable #edit"
+PLAYBOOK_CREATOR_LINE = "Original creator: {creator}"
+PLAYBOOK_SOURCE_LINE = "Source: {source_url}"
+PLAYBOOK_SHORTS_TAG = "shorts"
+# Auto-posting cadence: one video a day, never a burst.
+PLAYBOOK_SOURCE_INTERVAL_SECONDS = 86400
+
+
+def seed_playbook(tg_id: int = PLAYBOOK_TG_ID) -> List[str]:
+    """Apply the Channel Playbook to `tg_id` once; returns what was written.
+
+    Returns an empty list when this database was already seeded, which is the
+    normal case for every boot after the first. Keeping the version in the
+    marker's value (rather than a bare flag) leaves room to ship a later
+    playbook without re-running this one.
+    """
+    if get_setting(PLAYBOOK_MARKER_KEY) == PLAYBOOK_VERSION:
+        return []
+
+    # The row may not exist yet on a brand-new database; menu defaults fill in.
+    db_query('INSERT OR IGNORE INTO users (user_id, username, status, created_at) '
+             'VALUES (?, "", "free", ?)', (tg_id, datetime.utcnow().isoformat()))
+    db_query('''UPDATE users
+                   SET last_description = ?, last_tags = ?, default_privacy = ?,
+                       desc_template = ?, creator_line_template = ?,
+                       source_line_template = ?, shorts_tag = ?
+                 WHERE user_id = ?''',
+             (PLAYBOOK_DESCRIPTION, PLAYBOOK_TAGS, PLAYBOOK_PRIVACY,
+              PLAYBOOK_DESC_TEMPLATE, PLAYBOOK_CREATOR_LINE,
+              PLAYBOOK_SOURCE_LINE, PLAYBOOK_SHORTS_TAG, tg_id))
+    changed = [f"settings for Telegram id {tg_id}: description, tags, "
+               "public privacy, 4 templates"]
+
+    # Existing auto-post sources get the cadence too; sources the owner adds
+    # later start from the menu defaults, which is their choice to make.
+    try:
+        db_query(
+            'UPDATE tiktok_sources SET interval_seconds = ?, max_per_run = 1, '
+            'stagger_minutes = 0, privacy_status = ? WHERE user_id = ?',
+            (PLAYBOOK_SOURCE_INTERVAL_SECONDS, PLAYBOOK_PRIVACY, tg_id))
+    except sqlite3.Error as exc:  # table missing on a very old database
+        print(f"[playbook] source cadence skipped: {exc}")
+    changed.append("auto-post cadence: 1/day, 1 per check, public")
+
+    set_setting(PLAYBOOK_MARKER_KEY, PLAYBOOK_VERSION)
+    return changed
+
+
 def is_banned(uid: int) -> bool:
     row = db_query('SELECT banned FROM users WHERE user_id = ?', (uid,), fetch=True)
     return bool(row and row[0][0])
@@ -2190,6 +2261,15 @@ def prune_download_tokens() -> int:
 
 
 init_db()
+
+# Applies the Channel Playbook on the first boot of a database and never again,
+# so the deploy configures the owner account while later menu edits survive.
+# Wrapped because a playbook value is never worth failing a boot over.
+try:
+    for _line in seed_playbook():
+        print(f"[playbook] applied {_line}")
+except Exception as _exc:  # noqa: BLE001 - boot must survive a bad seed
+    print(f"[playbook] skipped: {_exc}")
 
 # ═════════════════════════════════════════════════════════════════
 #  ENCRYPTION SERVICE
