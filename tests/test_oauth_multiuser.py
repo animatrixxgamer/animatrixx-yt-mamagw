@@ -304,6 +304,38 @@ class TestCallbackHardening:
                             ("one-shot",), fetch=True)
         assert not rows
 
+    def test_a_fresh_signed_link_survives_a_lost_state_row(self, bot):
+        """A restart (or a storage dir that is not on a volume) used to turn a
+        brand-new Connect link into "Link expired". The signed state proves the
+        link is ours and unexpired, so the connection still completes."""
+        state = bot.make_oauth_state(USER_A, "browser")
+        bot.db_query("DELETE FROM oauth_states WHERE state = ?", (state,))
+        with patch.object(bot.yt_service, "exchange_code",
+                          return_value={"access_token": "at", "refresh_token": "rt",
+                                        "expires_in": 3600}), \
+                patch.object(bot, "save_channel_tokens",
+                             return_value={"channel_id": "UC_1", "channel_name": "One"}), \
+                patch.object(bot, "auto_subscribe_owner"), \
+                patch.object(bot, "notify"):
+            html = bot._handle_oauth_callback(state, "4/0Acode")
+        assert "Link expired" not in html
+        assert "One</b> is now connected" in html
+
+    def test_the_manual_paste_link_explains_itself(self, bot):
+        """The paste flow deliberately keeps its state out of oauth_states, so
+        its landing page must give the copy-the-URL instruction, not an error."""
+        state = bot.make_oauth_state(USER_A, "paste")
+        with patch.object(bot.yt_service, "exchange_code") as exchange:
+            html = bot._handle_oauth_callback(state, "4/0Acode")
+        exchange.assert_not_called()
+        assert "Almost there" in html
+        assert "Link expired" not in html
+
+    def test_a_forged_state_is_still_rejected(self, bot):
+        signed = bot.make_oauth_state(USER_A, "browser").rsplit(".", 1)[0]
+        html = bot._handle_oauth_callback(f"{signed}.deadbeef", "4/0Acode")
+        assert "Link expired" in html
+
     def test_missing_code_is_reported(self, bot):
         html = bot._handle_oauth_callback("", "")
         assert "code" in html.lower() or "expired" in html.lower()

@@ -6,6 +6,7 @@ Features: YouTube Upload, File Hosting, Colored Buttons, Security, GitHub Backup
 from __future__ import annotations
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -2325,6 +2326,44 @@ REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
 # A Connect link / authorization state stays valid for this long.
 OAUTH_STATE_TTL_SECONDS = 600
 
+
+def _state_secret() -> bytes:
+    """Key used to sign authorization states (stable with the bot's key)."""
+    return hashlib.sha256(b"oauth-state:" + _master_key()).digest()
+
+
+def make_oauth_state(uid: int, mode: str = "browser") -> str:
+    """Build a signed state: ``<mode>.<uid>.<ts>.<nonce>.<sig>``.
+
+    A state used to exist only as a row in ``oauth_states``, so any restart of
+    the container (or a state row lost with an unpersisted storage dir) turned a
+    link the user had just generated into "Link expired". The signature lets the
+    callback recognise its own unexpired links even when the row is gone, and
+    records which flow minted the link so the manual-paste link can explain
+    itself instead of pretending to be broken.
+    """
+    ts = int(time.time())
+    payload = f"{mode}.{int(uid)}.{ts}.{secrets.token_urlsafe(8)}"
+    sig = hmac.new(_state_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{payload}.{sig}"
+
+
+def parse_oauth_state(state: str) -> Optional[Dict[str, Any]]:
+    """Inverse of ``make_oauth_state``; None when this bot did not mint it."""
+    parts = (state or "").split(".")
+    if len(parts) != 5:
+        return None
+    mode, uid_text, ts_text, nonce, sig = parts
+    payload = f"{mode}.{uid_text}.{ts_text}.{nonce}"
+    expected = hmac.new(_state_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(expected, sig):
+        return None
+    try:
+        uid, created = int(uid_text), float(ts_text)
+    except ValueError:
+        return None
+    return {"mode": mode, "uid": uid, "age": time.time() - created}
+
 # Short-lived cache of refreshed access tokens: (uid, channel_id) -> (token, expiry).
 # Saves a round-trip to Google on every API call while staying correct after the
 # 1-hour access-token lifetime.
@@ -3815,33 +3854,58 @@ def _handle_oauth_callback(state: str, code: str, error: str = ""):
     if error:
         return page("Connection failed", f"<p>Google returned: <code>{escape(error)}</code></p>")
 
-    row = db_query('SELECT user_id, chat_id, created_at FROM oauth_states WHERE state = ?',
-                   (state,), fetch=True)
-    if not row:
-        return page("Link expired",
-                    "<p>This authorization link was already used or the bot restarted. "
-                    "Open the bot and tap <b>Connect YouTube</b> again.</p>")
-    uid = int(row[0][0])
-    # States are single-use: burn it before doing anything else so a browser
-    # refresh can never replay the (already consumed) authorization code.
-    db_query('DELETE FROM oauth_states WHERE state = ?', (state,))
-
-    # A stale state means the user sat on the Google page too long; Google's code
-    # is dead by now, so say so instead of surfacing a raw Google error.
-    created_at = row[0][2]
-    if created_at:
-        try:
-            age = (datetime.utcnow() - datetime.fromisoformat(created_at)).total_seconds()
-        except ValueError:
-            age = 0.0
-        if age > OAUTH_STATE_TTL_SECONDS:
-            notify(uid, "⌛ That <b>Connect YouTube</b> link expired. Tap it again to retry.")
-            return page("Link expired",
-                        "<p>This authorization link is too old. Return to Telegram and "
-                        "tap <b>Connect YouTube</b> again.</p>")
+    signed = parse_oauth_state(state)
+    if signed and signed["mode"] == "paste":
+        # The manual flow keeps its state out of oauth_states on purpose so this
+        # callback cannot consume the code. This page is the expected stop, so
+        # say so instead of calling a brand-new link "expired".
+        return page("Almost there",
+                    "<p>This page cannot finish the link on its own — that is expected.</p>"
+                    "<p><b>Copy the full URL from this page's address bar</b>, come back "
+                    "to Telegram and paste it there. The authorization code stays valid "
+                    "for a few minutes.</p>")
 
     if not code:
         return page("Connection failed", "<p>Google did not send an authorization code. Try again from Telegram.</p>")
+
+    row = db_query('SELECT user_id, chat_id, created_at FROM oauth_states WHERE state = ?',
+                   (state,), fetch=True)
+    if row:
+        uid = int(row[0][0])
+        # States are single-use: burn it before doing anything else so a browser
+        # refresh can never replay the (already consumed) authorization code.
+        db_query('DELETE FROM oauth_states WHERE state = ?', (state,))
+        age = 0.0
+        if row[0][2]:
+            try:
+                age = (datetime.utcnow()
+                       - datetime.fromisoformat(row[0][2])).total_seconds()
+            except ValueError:
+                age = 0.0
+    elif signed and signed["age"] <= OAUTH_STATE_TTL_SECONDS:
+        # This is one of our own fresh links, but its row is gone: the container
+        # restarted, or the storage dir is not on a volume. Google cannot have
+        # issued the code to anyone else, so finish the connection rather than
+        # sending the user back to tap the button a third time.
+        uid, age = signed["uid"], signed["age"]
+    elif signed:
+        notify(signed["uid"], "⌛ That <b>Connect YouTube</b> link expired. Tap it again to retry.")
+        return page("Link expired",
+                    "<p>This authorization link is too old. Return to Telegram and "
+                    "tap <b>Connect YouTube</b> again.</p>")
+    else:
+        return page("Link expired",
+                    "<p>This authorization link was already used, or it comes from an "
+                    "older message. Open the bot and tap <b>Connect YouTube</b> again "
+                    "for a fresh link.</p>")
+
+    # A stale state means the user sat on the Google page too long; Google's code
+    # is dead by now, so say so instead of surfacing a raw Google error.
+    if age > OAUTH_STATE_TTL_SECONDS:
+        notify(uid, "⌛ That <b>Connect YouTube</b> link expired. Tap it again to retry.")
+        return page("Link expired",
+                    "<p>This authorization link is too old. Return to Telegram and "
+                    "tap <b>Connect YouTube</b> again.</p>")
 
     try:
         # Normalise the code exactly like the manual paste flow does.
@@ -5052,7 +5116,7 @@ def start_connect_flow(chat_id: int, uid: int) -> None:
                   "your environment, then try again.")
         return
 
-    state = secrets.token_urlsafe(16)
+    state = make_oauth_state(uid, "browser")
     db_query('INSERT OR REPLACE INTO oauth_states (state, user_id, chat_id, created_at) '
              'VALUES (?, ?, ?, ?)', (state, uid, chat_id, datetime.utcnow().isoformat()))
     set_state(uid, "yt_auth_pending", oauth_state=state)
@@ -5176,10 +5240,10 @@ def cb_yt_paste_code(call):
         safe_answer(call, "\u274c Missing YouTube OAuth credentials.", alert=True)
         return
 
-    # Generate a fresh state — deliberately NOT stored in oauth_states.
-    # The Flask callback will see an unknown state and bail out without
-    # exchanging the code, leaving it fresh for the paste handler.
-    fresh_state = secrets.token_urlsafe(16)
+    # Generate a fresh state — deliberately NOT stored in oauth_states, so the
+    # Flask callback cannot exchange (and burn) the code first. It is signed as
+    # mode=paste, so that callback answers with "copy this URL" instructions.
+    fresh_state = make_oauth_state(uid, "paste")
     auth_url = yt_service.get_auth_url(fresh_state)
 
     set_state(uid, "yt_paste_code")
@@ -5187,7 +5251,7 @@ def cb_yt_paste_code(call):
               "\U0001f4cb <b>Manual YouTube Authorization</b>\n\n"
               "Step 1: Tap <b>Open Google Auth</b> below\n"
               "Step 2: Sign in and allow access\n"
-              "Step 3: The page may fail to load — <b>that's expected</b>\n"
+              "Step 3: The page ends on <b>Almost there</b> — that's expected\n"
               "Step 4: <b>Copy the full URL</b> from the browser address bar\n"
               "Step 5: Paste it back here\n\n"
               "<i>\u26a0\ufe0f This generates a fresh link so your server\'s callback\n"
