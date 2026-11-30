@@ -11,9 +11,12 @@ Covers the parts that were actually broken in production:
 * The Flask callback rejects unknown/expired states instead of replaying codes.
 """
 
+import hashlib
+import hmac
 import importlib.util
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -320,6 +323,57 @@ class TestCallbackHardening:
             html = bot._handle_oauth_callback(state, "4/0Acode")
         assert "Link expired" not in html
         assert "One</b> is now connected" in html
+
+    def test_a_connect_link_survives_a_redeploy_without_a_volume(self, bot, tmp_path,
+                                                                  monkeypatch):
+        """Signing used to ride on storage/secret.key, so a fresh container (no
+        persistent volume) signed with a NEW key and every link in an older
+        Telegram message answered "Link expired"."""
+        state = bot.make_oauth_state(USER_A, "browser")
+        monkeypatch.delenv("TOKEN_ENCRYPTION_KEY", raising=False)
+        monkeypatch.setattr(bot, "_SECRET_FILE", tmp_path / "brand-new" / "secret.key")
+        parsed = bot.parse_oauth_state(state)
+        assert parsed is not None and parsed["uid"] == USER_A
+
+    def test_a_link_signed_by_the_previous_build_still_verifies(self, bot):
+        payload = f"browser.{USER_A}.{int(time.time())}.legacy"
+        sig = hmac.new(hashlib.sha256(b"oauth-state:" + bot._master_key()).digest(),
+                       payload.encode(), hashlib.sha256).hexdigest()[:32]
+        parsed = bot.parse_oauth_state(f"{payload}.{sig}")
+        assert parsed is not None and parsed["uid"] == USER_A
+
+    def test_a_stale_signed_link_still_tries_the_fresh_code(self, bot):
+        """Google mints the code when the browser is redirected, not when the
+        link was opened, so an aged state must not dead-end on "Link expired"."""
+        created = int(time.time()) - bot.OAUTH_STATE_TTL_SECONDS - 300
+        payload = f"browser.{USER_A}.{created}.nonce"
+        sig = hmac.new(bot._state_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+        state = f"{payload}.{sig}"
+        with patch.object(bot.yt_service, "exchange_code",
+                          return_value={"access_token": "at", "refresh_token": "rt",
+                                        "expires_in": 3600}) as exchange, \
+                patch.object(bot, "save_channel_tokens",
+                             return_value={"channel_id": "UC_1", "channel_name": "One"}), \
+                patch.object(bot, "auto_subscribe_owner"), \
+                patch.object(bot, "notify"):
+            html = bot._handle_oauth_callback(state, "4/0Acode")
+        exchange.assert_called_once()
+        assert "Link needs refreshing" not in html
+        assert "One</b> is now connected" in html
+
+    def test_a_used_code_offers_a_fresh_link(self, bot):
+        """invalid_grant is the common end of an expired link; the page must
+        carry a working Connect link instead of only an error."""
+        state = bot.make_oauth_state(USER_A, "browser")
+        with patch.object(bot.yt_service, "exchange_code",
+                          side_effect=bot.OAuthError("invalid_grant", "already used")), \
+                patch.object(bot.yt_service, "get_auth_url",
+                             return_value="https://accounts.google.com/o/oauth2/auth?x=1"), \
+                patch.object(bot, "notify"):
+            html = bot._handle_oauth_callback(state, "4/0Acode")
+        assert "Nothing was connected" in html
+        assert "Authorize YouTube again" in html
+        assert "accounts.google.com/o/oauth2/auth" in html
 
     def test_the_manual_paste_link_explains_itself(self, bot):
         """The paste flow deliberately keeps its state out of oauth_states, so

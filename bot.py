@@ -2416,9 +2416,31 @@ REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
 OAUTH_STATE_TTL_SECONDS = 600
 
 
+def _state_secrets() -> List[bytes]:
+    """Candidate keys for authorization states, current one first.
+
+    A Connect link is signed when the button is rendered and verified when
+    Google redirects back, so the key has to outlive the process. Deriving it
+    from TOKEN_ENCRYPTION_KEY (or, when that is unset, from the bot token) keeps
+    it stable across redeploys; deriving it from storage/secret.key alone meant
+    every container without a persistent volume re-signed with a NEW key, so a
+    link sent minutes earlier — and every link in an older Telegram message —
+    answered "Link expired".
+
+    The storage-derived key stays in the list as a fallback so links minted by
+    the previous build still verify after this one starts.
+    """
+    stable = (os.environ.get("TOKEN_ENCRYPTION_KEY") or "").strip() or f"{TOKEN}|{OWNER_ID}"
+    keys = [hashlib.sha256(b"oauth-state:" + stable.encode()).digest()]
+    legacy = hashlib.sha256(b"oauth-state:" + _master_key()).digest()
+    if legacy not in keys:
+        keys.append(legacy)
+    return keys
+
+
 def _state_secret() -> bytes:
-    """Key used to sign authorization states (stable with the bot's key)."""
-    return hashlib.sha256(b"oauth-state:" + _master_key()).digest()
+    """Key new authorization states are signed with."""
+    return _state_secrets()[0]
 
 
 def make_oauth_state(uid: int, mode: str = "browser") -> str:
@@ -2444,8 +2466,11 @@ def parse_oauth_state(state: str) -> Optional[Dict[str, Any]]:
         return None
     mode, uid_text, ts_text, nonce, sig = parts
     payload = f"{mode}.{uid_text}.{ts_text}.{nonce}"
-    expected = hmac.new(_state_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
-    if not hmac.compare_digest(expected, sig):
+    for key in _state_secrets():
+        expected = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()[:32]
+        if hmac.compare_digest(expected, sig):
+            break
+    else:
         return None
     try:
         uid, created = int(uid_text), float(ts_text)
@@ -3939,6 +3964,37 @@ def oauth_check_page():
     return page("OAuth self-check", f"<p>{'<br>'.join(body.splitlines())}</p>")
 
 
+def fresh_connect_url(uid: int) -> str:
+    """Mint a brand-new browser Connect link for ``uid``, ready to be tapped.
+
+    Used where the user's current link cannot be finished — an aged state or a
+    Google code that was already spent — so an expired link costs one extra tap
+    instead of dead-ending in a browser with no way back to Telegram.
+    """
+    if yt_service is None:
+        return ""
+    state = make_oauth_state(uid, "browser")
+    db_query('INSERT OR REPLACE INTO oauth_states (state, user_id, chat_id, created_at) '
+             'VALUES (?, ?, ?, ?)', (state, uid, uid, datetime.utcnow().isoformat()))
+    return yt_service.get_auth_url(state)
+
+
+def oauth_retry_page(uid: int) -> str:
+    """Say why this link cannot be finished, and hand over one that can."""
+    link = fresh_connect_url(uid)
+    button = ""
+    if link:
+        button = ('<p><a href="' + escape(link) + '" style="display:inline-block;'
+                  'padding:11px 18px;border-radius:10px;background:#2563eb;color:#fff;'
+                  'text-decoration:none;font-weight:600">Authorize YouTube again</a></p>')
+    return page("Link needs refreshing",
+                "<p>This authorization link can no longer be finished — it was already "
+                "used, or the page sat open longer than Google's code lasts. "
+                "<b>Nothing was connected.</b></p>"
+                + button
+                + "<p>Or go back to Telegram and tap <b>Connect YouTube</b>.</p>")
+
+
 def _handle_oauth_callback(state: str, code: str, error: str = ""):
     if error:
         return page("Connection failed", f"<p>Google returned: <code>{escape(error)}</code></p>")
@@ -3971,30 +4027,28 @@ def _handle_oauth_callback(state: str, code: str, error: str = ""):
                        - datetime.fromisoformat(row[0][2])).total_seconds()
             except ValueError:
                 age = 0.0
-    elif signed and signed["age"] <= OAUTH_STATE_TTL_SECONDS:
-        # This is one of our own fresh links, but its row is gone: the container
+    elif signed:
+        # This is one of our own links, but its row is gone: the container
         # restarted, or the storage dir is not on a volume. Google cannot have
         # issued the code to anyone else, so finish the connection rather than
         # sending the user back to tap the button a third time.
+        #
+        # Age is deliberately not a rejection here. Google mints the
+        # authorization code when the browser is redirected, not when the link
+        # was opened, so a state older than the TTL can still carry a perfectly
+        # fresh code — and one that really was spent comes back as invalid_grant
+        # with the retry page below.
         uid, age = signed["uid"], signed["age"]
-    elif signed:
-        notify(signed["uid"], "⌛ That <b>Connect YouTube</b> link expired. Tap it again to retry.")
-        return page("Link expired",
-                    "<p>This authorization link is too old. Return to Telegram and "
-                    "tap <b>Connect YouTube</b> again.</p>")
     else:
         return page("Link expired",
                     "<p>This authorization link was already used, or it comes from an "
                     "older message. Open the bot and tap <b>Connect YouTube</b> again "
                     "for a fresh link.</p>")
 
-    # A stale state means the user sat on the Google page too long; Google's code
-    # is dead by now, so say so instead of surfacing a raw Google error.
-    if age > OAUTH_STATE_TTL_SECONDS:
-        notify(uid, "⌛ That <b>Connect YouTube</b> link expired. Tap it again to retry.")
-        return page("Link expired",
-                    "<p>This authorization link is too old. Return to Telegram and "
-                    "tap <b>Connect YouTube</b> again.</p>")
+    # An unsigned state is a row minted before states were signed, and only its
+    # timestamp proves freshness. Hand back a working link instead of a dead end.
+    if age > OAUTH_STATE_TTL_SECONDS and not signed:
+        return oauth_retry_page(uid)
 
     try:
         # Normalise the code exactly like the manual paste flow does.
@@ -4022,6 +4076,10 @@ def _handle_oauth_callback(state: str, code: str, error: str = ""):
         hint = _oauth_error_hint(oauth_exc)
         notify(uid, f"❌ YouTube connection failed: "
                     f"<code>{escape(oauth_exc.error)}</code>{escape(hint)}")
+        if oauth_exc.error == "invalid_grant":
+            # Almost always a used code or an app still in Testing mode. Offer a
+            # fresh link right on the page so the browser flow can finish.
+            return oauth_retry_page(uid)
         return page("Connection failed",
                     f"<p><b>{escape(oauth_exc.error)}</b>: "
                     f"{escape(oauth_exc.description[:300])}{escape(hint)}</p>")
