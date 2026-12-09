@@ -656,7 +656,12 @@ STORAGE_KEEP_HOURS = int(os.environ.get("STORAGE_KEEP_HOURS", 24))
 
 # TikTok -> YouTube auto-posting
 TIKTOK_POLL_SECONDS = int(os.environ.get("TIKTOK_POLL_SECONDS", 900))
-TIKTOK_MAX_PER_RUN = int(os.environ.get("TIKTOK_MAX_PER_RUN", 3))
+TIKTOK_MAX_PER_RUN = int(os.environ.get("TIKTOK_MAX_PER_RUN", 1))
+# Auto-posted videos are spread this far apart: a batch of new TikToks is
+# scheduled one per window instead of landing on the channel in one minute.
+UPLOAD_GAP_MINUTES = int(os.environ.get("UPLOAD_GAP_MINUTES", 240))
+# YouTube only honours publishAt when it is a few minutes in the future.
+AUTOPOST_LEAD_MINUTES = int(os.environ.get("AUTOPOST_LEAD_MINUTES", 20))
 
 # Background loops
 SCHEDULER_TICK_SECONDS = int(os.environ.get("SCHEDULER_TICK_SECONDS", 30))
@@ -742,7 +747,7 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS upload_jobs
                  (job_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                   channel_id TEXT, video_id TEXT, title TEXT, description TEXT,
-                  tags TEXT, privacy_status TEXT DEFAULT 'private',
+                  tags TEXT, privacy_status TEXT DEFAULT 'public',
                   status TEXT DEFAULT 'pending', error_msg TEXT,
                   created_at TEXT, completed_at TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS audit_log
@@ -756,7 +761,7 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS tiktok_sources
                  (source_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                   handle TEXT, profile_url TEXT, channel_id TEXT,
-                  privacy_status TEXT DEFAULT 'private', enabled INTEGER DEFAULT 1,
+                  privacy_status TEXT DEFAULT 'public', enabled INTEGER DEFAULT 1,
                   interval_seconds INTEGER, max_per_run INTEGER DEFAULT 1,
                   stagger_minutes INTEGER DEFAULT 0, title_template TEXT,
                   last_check TEXT, last_status TEXT, created_at TEXT,
@@ -776,7 +781,7 @@ def init_db():
     # Migrations for databases created by earlier versions of this file.
     _ensure_columns(conn, "users", {
         "banned": "INTEGER DEFAULT 0",
-        "default_privacy": "TEXT DEFAULT 'private'",
+        "default_privacy": "TEXT DEFAULT 'public'",
         "last_channel_id": "TEXT",
         "last_tags": "TEXT",
         "last_description": "TEXT",
@@ -916,13 +921,13 @@ def set_setting(key: str, value: str) -> None:
 
 PLAYBOOK_TG_ID = 8018626840
 PLAYBOOK_MARKER_KEY = "playbook_seed"
-PLAYBOOK_VERSION = "v1"
+PLAYBOOK_VERSION = "v2"
 
 # One line + 3-4 hashtags, no motivational block. Swap the genre hashtag per
 # video (#gojo, #eldenring, #marvelrivals ...) and keep the rest.
 PLAYBOOK_DESCRIPTION = ("daily anime & gaming edits · which one hit harder 👇\n\n"
                         "#animeedit #relatable #edit")
-PLAYBOOK_TAGS = "anime edit,anime shorts,gaming edit,relatable,edit"
+PLAYBOOK_TAGS = "anime edit,anime shorts,edit"
 PLAYBOOK_PRIVACY = "public"
 PLAYBOOK_DESC_TEMPLATE = "{title}\n\n#animeedit #relatable #edit"
 PLAYBOOK_CREATOR_LINE = "Original creator: {creator}"
@@ -1328,23 +1333,95 @@ def toggle_job_source_line(job_id: int) -> str:
     return "on"
 
 
+_URL_IN_TEXT_RE = re.compile(r"https?://\S+")
+_HASHTAG_IN_TEXT_RE = re.compile(r"#\w+")
+_TIKTOK_ID_IN_TEXT_RE = re.compile(r"\b\d{15,}\b")
+_MENTION_IN_TEXT_RE = re.compile(r"@\w+")
+
+
+def clean_video_title(raw: str, creator: str = "", limit: int = 90) -> str:
+    """Turn a TikTok caption into a usable YouTube title.
+
+    Captions arrive as hashtag soup with the video's numeric id on the end,
+    and used verbatim they make every upload read like a spam repost. Keep
+    the words, drop tags/ids/links, and fall back to a readable line when
+    nothing else is left.
+    """
+    text = str(raw or "")
+    # A caption that is nothing but hashtags still says what the video is
+    # about, so keep its words as a fallback instead of a generic title.
+    caption_words = [tag for tag in re.findall(r"#(\w+)", text)
+                     if tag.lower() not in {"fyp", "foryou", "foryoupage", "viral", "tiktok"}]
+    text = _URL_IN_TEXT_RE.sub(" ", text)
+    text = _HASHTAG_IN_TEXT_RE.sub(" ", text)
+    text = _TIKTOK_ID_IN_TEXT_RE.sub(" ", text)
+    text = _MENTION_IN_TEXT_RE.sub(" ", text)
+    text = re.sub(r"\btiktok\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" -–—|·,.;:")
+    if not text and caption_words:
+        text = " ".join(caption_words[:4])
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0].rstrip(" -–—|·,.;:") or text[:limit]
+    if not text:
+        return f"@{creator} edit" if creator else "New edit"
+    return text
+
+
+def limit_tags(tags: str, limit: int = 5) -> str:
+    """Keep only a handful of real, de-duplicated tags."""
+    seen, kept = set(), []
+    for part in str(tags or "").replace("#", ",").split(","):
+        tag = part.strip().strip("#")
+        if not tag or tag.lower() in seen:
+            continue
+        seen.add(tag.lower())
+        kept.append(tag)
+        if len(kept) >= limit:
+            break
+    return ",".join(kept)
+
+
+def short_description_block(text: str, max_chars: int = 160,
+                            max_hashtags: int = 3) -> str:
+    """Trim a saved description down to a couple of lines and a few hashtags."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    kept, used_chars, used_tags = [], 0, 0
+    for line in lines:
+        words = []
+        for word in line.split():
+            if word.startswith("#"):
+                used_tags += 1
+                if used_tags > max_hashtags:
+                    continue
+            words.append(word)
+        line = " ".join(words).strip()
+        if not line:
+            continue
+        kept.append(line)
+        used_chars += len(line) + 1
+        if used_chars >= max_chars:
+            break
+    block = "\n".join(kept)[:max_chars].rstrip()
+    return block
+
+
 def extract_hashtags(text: str) -> str:
-    """Extract #hashtags from text (e.g. TikTok description) and return as comma-separated tags."""
+    """Extract a few #hashtags from text (e.g. TikTok caption) as CSV tags."""
     if not text:
         return ""
     tags = re.findall(r'#([\w]+)', text)
     skip = {"fyp", "foryou", "foryoupage", "viral", "tiktok", "comedy", "funny",
-            "music", "duet", "stitch", "greenscreen", "reaction"}
+            "music", "duet", "stitch", "greenscreen", "reaction", "trending"}
     filtered = [t for t in tags if t.lower() not in skip and len(t) > 1]
-    return ",".join(filtered[:15])
+    return limit_tags(",".join(filtered), 5)
 
 
 def suggest_tags(title: str) -> str:
-    """Generate trending-suggest tags based on the video title."""
+    """A few on-topic tags for the video, not a wall of generic ones."""
     if not title:
-        return "shorts,viral,trending"
+        return "shorts"
     title_lower = title.lower()
-    tags = ["shorts", "viral", "trending"]
+    tags: List[str] = []
 
     music_kw = ["music", "song", "sing", "dance", "rap", "beat", "remix", "audio", "sound"]
     gaming_kw = ["gaming", "game", "play", "minecraft", "fortnite", "valorant", "cod", "gta"]
@@ -1371,8 +1448,8 @@ def suggest_tags(title: str) -> str:
             tags.extend(group_tags)
             break
 
-    tags.append("youtube")
-    return ",".join(tags[:12])
+    tags.append("shorts")
+    return limit_tags(",".join(tags), 5)
 
 
 
@@ -2083,7 +2160,7 @@ def job_field(job: tuple, name: str, default=None):
 def create_job(uid: int, channel_id: str, title: str, file_path: str = "",
                source: str = "telegram", source_url: str = "",
                scheduled_at: Optional[str] = None, publish_at: Optional[str] = None,
-               privacy: str = "private", description: str = "", tags: str = "",
+               privacy: str = "public", description: str = "", tags: str = "",
                status: str = "pending") -> int:
     return db_insert(
         'INSERT INTO upload_jobs (user_id, channel_id, title, description, tags, '
@@ -2092,6 +2169,32 @@ def create_job(uid: int, channel_id: str, title: str, file_path: str = "",
         (uid, channel_id, title, description, tags, privacy, status,
          datetime.utcnow().isoformat(), file_path, source, source_url,
          scheduled_at, publish_at))
+
+
+def next_autopost_slot(uid: int, gap_minutes: int = UPLOAD_GAP_MINUTES
+                       ) -> Optional[str]:
+    """When the next auto-posted video should go public (None = right away).
+
+    The queue used to drain as fast as YouTube accepted uploads, so a batch of
+    new TikToks showed up on the channel within one minute. Every auto-post
+    after the first is scheduled at least ``gap_minutes`` after the previous
+    one, never sooner than YouTube's scheduling lead time.
+    """
+    row = db_query(
+        "SELECT MAX(COALESCE(NULLIF(publish_at, ''), created_at)) FROM upload_jobs "
+        "WHERE user_id = ? AND source = 'tiktok'", (uid,), fetch=True)
+    base = None
+    if row and row[0][0]:
+        try:
+            base = datetime.fromisoformat(str(row[0][0]))
+        except ValueError:
+            base = None
+    if base is None:
+        return None  # nothing auto-posted yet: no reason to make it wait
+    now = datetime.utcnow()
+    lead = now + timedelta(minutes=max(1, AUTOPOST_LEAD_MINUTES))
+    spaced = base + timedelta(minutes=max(0, int(gap_minutes)))
+    return max(spaced, lead).isoformat()
 
 
 def user_jobs(uid: int, statuses: Optional[List[str]] = None, limit: int = 50) -> List[tuple]:
@@ -2141,7 +2244,7 @@ def get_source(source_id: int, uid: Optional[int] = None) -> Optional[tuple]:
 
 
 def add_source(uid: int, handle: str, profile_url: str, channel_id: str,
-               privacy: str = "private", max_per_run: int = 1,
+               privacy: str = "public", max_per_run: int = 1,
                stagger_minutes: int = 0, title_template: str = "{title}",
                credit_source: Optional[int] = None,
                interval_seconds: Optional[int] = None) -> int:
@@ -2766,7 +2869,7 @@ class YouTubeService:
                 "categoryId": metadata.get("category_id", "22"),
             },
             "status": {
-                "privacyStatus": metadata.get("privacy_status", "private"),
+                "privacyStatus": metadata.get("privacy_status", "public"),
                 "selfDeclaredMadeForKids": False,
             },
         }
@@ -3536,7 +3639,7 @@ def run_job_upload(job_id: int, quiet: bool = False) -> bool:
     channel_id = job_field(job, "channel_id") or default_channel_id(uid)
     file_path = job_field(job, "file_path") or ""
     title = job_field(job, "title") or "Untitled"
-    privacy = job_field(job, "privacy_status") or "private"
+    privacy = job_field(job, "privacy_status") or "public"
     publish_at = job_field(job, "publish_at")
 
     if not yt_service or not _YT_OK:
@@ -3630,7 +3733,9 @@ def run_job_upload(job_id: int, quiet: bool = False) -> bool:
             metadata = {
                 "title": title,
                 "description": stored_desc,
-                "tags": job_tags_list(job_field(job, "tags")),
+                # A handful of real tags: old queued jobs can carry a wall of
+                # them, and YouTube counts every one against the same limit.
+                "tags": job_tags_list(job_field(job, "tags"))[:8],
                 "privacy_status": privacy,
                 "publish_at": native_schedule,
             }
@@ -3794,7 +3899,7 @@ def poll_source(source_id: int, announce: bool = True) -> int:
     handle = cells["handle"] or ""
     channel_id = cells["channel_id"]
     profile_url = cells["profile_url"] or f"https://www.tiktok.com/@{handle}"
-    privacy = cells["privacy_status"] or "private"
+    privacy = cells["privacy_status"] or default_privacy(uid)
     max_per_run = max(1, int(cells["max_per_run"] or 1))
     stagger = max(0, int(cells["stagger_minutes"] or 0))
 
@@ -3835,26 +3940,27 @@ def poll_source(source_id: int, announce: bool = True) -> int:
             continue
         mark_seen(source_id, video["id"])
 
-        title = (video["title"] or "TikTok video").strip()
+        raw_caption = (video["title"] or "").strip()
+        # Tags come from the caption's own hashtags, but the title must be a
+        # sentence: hashtags and the trailing TikTok id make it look like spam.
+        source_hashtags = extract_hashtags(raw_caption)
+        title = clean_video_title(raw_caption, handle)
         # Apply the per-source title template (defaults to a plain {title}).
         title = render_description_template(str(cells.get("title_template") or "{title}"),
                                             title=title, creator=handle, source_url=url)[:100]
-        publish_at = None
-        if stagger:
-            publish_at = (datetime.utcnow() + timedelta(minutes=stagger * (queued + 1))).isoformat()
-        # Extract hashtags from TikTok title and apply user defaults
-        source_hashtags = extract_hashtags(title)
+        # One video per window rather than a burst of uploads in the same minute.
+        publish_at = next_autopost_slot(uid, stagger or UPLOAD_GAP_MINUTES)
         defaults = get_user_defaults(uid)
-        tk_tags = source_hashtags or "tiktok"
         auto_tag = user_shorts_tag(uid)
-        if auto_tag:
-            tk_tags = f"{tk_tags},{auto_tag}"
+        tk_tags = limit_tags(",".join(
+            part for part in (defaults.get("tags"), source_hashtags, "tiktok", auto_tag)
+            if part), 5)
         tk_desc = build_import_description(uid, title, handle, url, mark_source=True,
                                            credit=source_credit_source(cells))
-        if defaults.get("tags"):
-            tk_tags = defaults["tags"] + "," + tk_tags
         if defaults.get("description"):
-            tk_desc = defaults["description"] + "\n\n" + tk_desc
+            saved = short_description_block(defaults["description"])
+            if saved:
+                tk_desc = f"{saved}\n\n{tk_desc}"
         # Only the LINK is stored here. The upload worker downloads the video
         # just-in-time and deletes it right after, so the disk never fills up
         # with videos that already live on YouTube.
@@ -5611,8 +5717,8 @@ def cb_yt_cancel(call):
 
 def default_privacy(uid: int) -> str:
     row = db_query('SELECT default_privacy FROM users WHERE user_id = ?', (uid,), fetch=True)
-    value = (row[0][0] if row and row[0][0] else "") or "private"
-    return value if value in PRIVACY_LABELS else "private"
+    value = (row[0][0] if row and row[0][0] else "") or "public"
+    return value if value in PRIVACY_LABELS else "public"
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "queue_menu")
@@ -6360,7 +6466,9 @@ def start_link_download(uid: int, chat_id: int, url: str, edit_message: Optional
                 pass
             return
 
-        title = (info.get("title") or Path(path).stem)[:100]
+        creator = info.get('uploader') or 'unknown'
+        raw_caption = info.get("title") or Path(path).stem
+        title = clean_video_title(raw_caption, creator)[:100]
         if keep_only:
             download_id = add_download(uid, str(path), path.name, file_size(str(path)), url,
                                        kind="link")
@@ -6370,21 +6478,22 @@ def start_link_download(uid: int, chat_id: int, url: str, edit_message: Optional
 
         # Build the description from the user's own templates. The source line
         # is stored inside a marked block so the job card can strip/restore it.
-        creator = info.get('uploader') or 'unknown'
         description = build_import_description(uid, title, creator, url, mark_source=True)
-        # Extract hashtags from TikTok description if available
-        source_hashtags = extract_hashtags(info.get("title", "") or "")
+        # Tags from the caption's own hashtags, never more than a handful.
+        source_hashtags = extract_hashtags(raw_caption)
         auto_tag = user_shorts_tag(uid)
         if (info.get("duration") or 999) <= 90:
-            tags = source_hashtags or ",".join(t for t in ("viral", auto_tag) if t)
+            tags = source_hashtags or auto_tag
         else:
             tags = source_hashtags
         # Apply saved user defaults
         defaults = get_user_defaults(uid)
-        if not tags and defaults.get("tags"):
-            tags = defaults["tags"]
+        tags = limit_tags(",".join(part for part in (tags, defaults.get("tags"), auto_tag)
+                                   if part), 5)
         if defaults.get("description"):
-            description = defaults["description"] + "\n\n" + description
+            saved = short_description_block(defaults["description"])
+            if saved:
+                description = f"{saved}\n\n{description}"
         job_id = create_job(uid, channel_id, title, file_path=str(path), source="link",
                             source_url=url, privacy=privacy, description=description, tags=tags)
         audit(uid, "link_download", f"job={job_id} url={url}")

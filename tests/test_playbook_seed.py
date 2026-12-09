@@ -122,12 +122,12 @@ class TestIdempotency:
 
     def test_a_different_playbook_version_runs_once_more(self, bot, monkeypatch):
         bot.seed_playbook()
-        monkeypatch.setattr(bot, "PLAYBOOK_VERSION", "v2")
+        monkeypatch.setattr(bot, "PLAYBOOK_VERSION", "v9")
         monkeypatch.setattr(bot, "PLAYBOOK_PRIVACY", "unlisted")
 
         assert bot.seed_playbook()
         assert _user(bot)["default_privacy"] == "unlisted"
-        assert bot.get_setting(bot.PLAYBOOK_MARKER_KEY) == "v2"
+        assert bot.get_setting(bot.PLAYBOOK_MARKER_KEY) == "v9"
 
 
 class TestSourcesAddedAfterTheSeed:
